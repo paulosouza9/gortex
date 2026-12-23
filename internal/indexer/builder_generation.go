@@ -252,6 +252,11 @@ type BuildRequest struct {
 	// Changes is the per-path difference between the base state and the target.
 	Changes []LayerPathChange
 
+	// readBaseFile reads a file as the base state of Changes holds it. nil
+	// when that state is not a committed tree; a build then does without what
+	// it could learn from the old content.
+	readBaseFile func(ctx context.Context, rel string) ([]byte, error)
+
 	// RootPath is the repository root every source path is relative to. It is
 	// the currency the parse pipeline works in; under a content source no read
 	// reaches it, but paths are still spelled against it.
@@ -634,6 +639,11 @@ type SparseGenerationBuilder struct {
 	// claimed base copy that yielded, in place of claimedBaseCopyRetryBackoff.
 	// Production never sets it.
 	copyRetryBackoff []time.Duration
+	// copyRetryQuiet and copyRetryWaitLimit are test seams for
+	// claimedBaseCopyRetryQuiet and claimedBaseCopyRetryWaitLimit. Production
+	// leaves them zero.
+	copyRetryQuiet     time.Duration
+	copyRetryWaitLimit time.Duration
 	// Tests may observe a committed withdrawal with the writer released.
 	withdrawalCommitted func(*store_sqlite.Store) error
 	// Tests may observe commit-layer post-pass stage boundaries.
