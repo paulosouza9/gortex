@@ -84,6 +84,7 @@ func Names() []string { return nil }
 		"use/make.go": `package use
 import "example.com/app/store"
 func open() *store.Disk { return nil }
+func New() (*store.Store, error) { return nil, nil }
 `,
 		"use/use.go": `package use
 import (
@@ -123,6 +124,7 @@ func (l *local) own() { l.Lock() }
 func (l *local) Near() {}
 func near(v []any) { pick(v).Near() }
 func fromFile() { d := open(); d.Get() }
+func fromPair() { s, err := New(); s.Lookup(); _ = err }
 func fromPackage() { _, s := store.Load(); s.Lookup() }
 func fromExternal() { b := bytes.NewReader(nil); c, _ := bytes.CutPrefix(nil, nil); b.Only(); c.Only() }
 func fromUnnamed() { n := store.Names(); n.Only() }
@@ -160,6 +162,7 @@ func clauseUnknown(n *absent.Mixed) { n.Mingle() }
 		"holder.ifaceField":    "store/store.go::Disk.Get",
 		"local.own":            "use/use.go::local.Lock",
 		"fromFile":             "store/store.go::Disk.Get",
+		"fromPair":             "store/store.go::Store.Lookup",
 		"fromPackage":          "store/store.go::Store.Lookup",
 		"fromExternal":         "",
 		"fromUnnamed":          "",
