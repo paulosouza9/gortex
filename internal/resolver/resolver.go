@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/pprof"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -381,6 +382,7 @@ type Resolver struct {
 	logger                      *zap.Logger
 	dirIndex                    map[string][]graph.FileNodeIdentity
 	lastDirIndex                map[string][]graph.FileNodeIdentity
+	neluaByBase                 map[string][]graph.FileNodeIdentity
 	buildPendingDirIndex        func()
 	// OnComputeDone, when set, fires once per ResolveAll immediately after
 	// the parallel compute loop has committed — BEFORE the deferred LSP
@@ -694,6 +696,7 @@ type Resolver struct {
 	// never falls back to GetFileNodes/file adjacency once per pass per file.
 	incrementalNodesByFile        map[string][]*graph.Node
 	incrementalOutByNode          map[string][]*graph.Edge
+	incrementalDetached           map[string][]*graph.Edge // by recording file
 	incrementalAttributionReindex []graph.EdgeReindex
 	// incrementalSiblingPaths are the frontier's same-package files whose
 	// nodes are not loaded yet: the first attribution read of any of them
@@ -3415,10 +3418,12 @@ func (r *Resolver) scopedFiles() []string {
 //   - lastDirIndex keys on the last path component of that directory
 //     so an import of "logger" matches any file under .../logger/.
 func (r *Resolver) buildDirIndexes() {
+	r.neluaByBase = nil
 	r.dirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	r.lastDirIndex = make(map[string][]graph.FileNodeIdentity, 128)
 	for file := range graph.FileNodeIdentitiesSeq(r.graph, nil) {
 		dir := filePathDir(file.FilePath)
+		r.indexNeluaModule(file)
 		r.dirIndex[dir] = append(r.dirIndex[dir], file)
 		last := lastPathComponent(dir)
 		if last != "" && last != dir {
@@ -3437,6 +3442,7 @@ func (r *Resolver) buildDirIndexes() {
 func (r *Resolver) clearDirIndexes() {
 	r.dirIndex = nil
 	r.lastDirIndex = nil
+	r.neluaByBase = nil
 	r.buildPendingDirIndex = nil
 	r.receiverTypeIdxByDir = nil
 }
@@ -4064,14 +4070,16 @@ func (r *Resolver) ResolveFileAndIncoming(filePath string) *ResolveStats {
 	defer r.clearLookupCache()
 
 	forwardStarted := time.Now()
-	r.resolveFileEdgesLocked(filePath, stats, reopened...)
+	r.resolveFileEdgesLocked(filePath, stats, slices.Concat(frontier.detached, reopened)...)
 	forwardDuration := time.Since(forwardStarted)
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked([]string{filePath})
 		return stats
 	}
 	attributionStarted := time.Now()
+	r.incrementalDetached = map[string][]*graph.Edge{filePath: frontier.detached}
 	r.runFileAttributionPassesForFileLocked(filePath)
+	r.incrementalDetached = nil
 	attributionDuration := time.Since(attributionStarted)
 	if stats.WriteRefused {
 		r.notePendingAttributionFilesLocked([]string{filePath})
@@ -4123,9 +4131,10 @@ type incrementalFileFrontier struct {
 	nodesByFile map[string][]*graph.Node
 	outByNode   map[string][]*graph.Edge
 	// detached are the unresolved edges recorded in the frontier files whose
-	// source is not a node: dataflow edges keyed from a call's placeholder or
-	// from the stub it was moved to. They are the files' own outgoing
-	// references like any node's out-edge, but no by-node read reaches them.
+	// source is not a node of theirs: dataflow edges keyed from a call's
+	// placeholder, from the stub it was moved to, or from a symbol of another
+	// file. They are the files' own outgoing references like any node's
+	// out-edge, but no by-node read reaches them.
 	detached []*graph.Edge
 	stubKeys []string
 	pending  []*graph.Edge
@@ -4798,7 +4807,7 @@ func (r *Resolver) fileOutEdges(filePath string) []*graph.Edge {
 // binds them, without the attribution tail — batch callers run the
 // attribution passes once after the whole batch instead of once per
 // file. Caller holds r.mu and has built the per-pass indexes.
-// extra edges, of other files, are bound with them.
+// extra edges, which no node of the file leads to, are bound with them.
 func (r *Resolver) resolveFileEdgesLocked(filePath string, stats *ResolveStats, extra ...*graph.Edge) {
 	nodesByFile := r.graph.GetFileNodesByPaths([]string{filePath})
 	ids := make([]string, 0, len(nodesByFile[filePath]))
@@ -4884,6 +4893,12 @@ func (r *Resolver) resolvePreparedFileEdgesLocked(
 	}
 	legs.lap("resolve_edges")
 	r.applyIncrementalReindexesLocked(reindexBatch, jobs, stats)
+	// Binding a reference moved the stored dataflow edges that started at its
+	// placeholder. Move these copies too, or the attribution passes look for
+	// rows that are gone.
+	if !stats.WriteRefused {
+		RepointPlaceholderSourcesInBatch(detached, reindexBatch)
+	}
 }
 
 func (stats *ResolveStats) applyReindexesWithWindow(g graph.Store, batch []graph.EdgeReindex, maxWait time.Duration) bool {
@@ -5973,6 +5988,18 @@ func (r *Resolver) resolveImport(e *graph.Edge, importPath string, stats *Resolv
 		stats.Unresolved++
 		return
 	}
+	if isNeluaRequire(e) {
+		// Resolve before the call guard builds its import closure, including
+		// on incremental saves where no whole-graph Lua pass runs.
+		r.ensurePendingDirIndex()
+		if target := r.resolveNeluaRequire(e.From, r.callerRepoPrefix(e), importPath); target != "" {
+			e.To, e.Origin = target, graph.OriginASTResolved
+			stats.Resolved++
+		} else {
+			stats.Unresolved++
+		}
+		return
+	}
 	if isLuaRequireEdge(e) {
 		// resolveLuaRequires owns this one; see the note on the helper.
 		stats.Unresolved++
@@ -6687,6 +6714,13 @@ func pickTopLevelValueCallee(candidates []*graph.Node, funcName, callerDir strin
 // genuine cross-repo case with import-reachability evidence.
 func (r *Resolver) resolveTypeOrFunc(e *graph.Edge, name string, stats *ResolveStats) {
 	callerRepo := r.callerRepoPrefix(e)
+	if e.Kind == graph.EdgeInstantiates {
+		if target := r.imbaImportedType(e.FilePath, name); target != nil && target.RepoPrefix == callerRepo {
+			e.To = target.ID
+			stats.Resolved++
+			return
+		}
+	}
 	candidates, aliased := r.phpAliasTypeCandidates(e, name, callerRepo)
 	if !aliased {
 		candidates = r.cachedFindNodesByNameInRepoForEdge(name, callerRepo, e)
@@ -8443,18 +8477,19 @@ func withoutSynthesizedExternalCalls(nodes []*graph.Node) []*graph.Node {
 }
 
 // detachedPendingAt reads the unresolved edges recorded at paths whose source
-// is not a node — a placeholder (`…unresolved::…`) or a stub — and that no
-// by-node read in outByNode already returned. A whole index resolves them in
-// the same pass as the call edges; a store that cannot serve rows by
-// recording file returns none (the in-memory graph).
+// is not a node — a placeholder (`…unresolved::…`) or a stub — and the dataflow
+// edges that start at a symbol of another file, when no by-node read in
+// outByNode already returned them. A whole index resolves them in the same
+// pass as the call edges; a store that cannot serve rows by recording file
+// returns none.
 func detachedPendingAt(g graph.Store, paths []string, outByNode map[string][]*graph.Edge) []*graph.Edge {
-	reader, ok := graph.RecordedEdgesOf(g)
-	if !ok || len(paths) == 0 {
+	if len(paths) == 0 {
 		return nil
 	}
+	recorded, _ := graph.EdgesRecordedAt(g, paths)
 	var out []*graph.Edge
-	for _, edge := range reader.RecordedEdgesAt(paths) {
-		if edge == nil || !graph.IsUnresolvedTarget(edge.To) || !detachedSource(edge.From) {
+	for _, edge := range recorded {
+		if edge == nil || !graph.IsUnresolvedTarget(edge.To) || (!detachedSource(edge.From) && !graph.IsDataflowKind(edge.Kind)) {
 			continue
 		}
 		if _, byNode := outByNode[edge.From]; byNode {
