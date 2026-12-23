@@ -5271,6 +5271,14 @@ func (r *Resolver) ResolveIncomingForNames(names, repoPrefixes []string) *Resolv
 	// one.
 	clear := r.buildPassIndexesForPending(pending)
 	defer clear()
+	// Without this every reference reads its candidates by itself.
+	defer r.clearLookupCache()
+	if err := r.warmLookupCache(pending); err != nil {
+		stats.Unresolved = len(pending)
+		r.logger.Warn("resolver: Go package preparation failed", zap.Error(err))
+		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)
+		return stats
+	}
 	r.resolveIncomingStubEdgesLocked(stubKeys, inByStub, stats)
 	if !stats.WriteRefused {
 		r.drainNonFrontierRetryWritesLocked(allowedRepo, allowedRepoint, &drainRefused)

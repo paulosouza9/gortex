@@ -19,7 +19,7 @@ import (
 type goDeclaration struct {
 	kind           graph.NodeKind
 	receiver, name string
-	repo           string
+	repo, path     string
 	methods        []string // of an interface
 	embeds         []string
 	detail         string // differs when a call can bind differently
@@ -88,31 +88,39 @@ func (r *Resolver) reopenGoCallsLocked(paths []string) []*graph.Edge {
 	for _, path := range paths {
 		o.inFiles[path] = true
 	}
+	var files []string
 	for _, path := range slices.Sorted(maps.Keys(r.priorDeclarations)) {
-		if !strings.HasSuffix(path, ".go") {
-			continue
+		if strings.HasSuffix(path, ".go") {
+			files = append(files, path)
 		}
-		before, after := goDeclarations(r.priorDeclarations[path]), goDeclarations(DeclarationSurfaceOf(r.graph.GetFileNodes(path)))
-		var changed []goDeclaration
+	}
+	current := r.graph.GetFileNodesByPaths(files)
+	changed := map[string][]goDeclaration{} // by repository
+	for _, path := range files {
+		before, after := goDeclarations(r.priorDeclarations[path]), goDeclarations(DeclarationSurfaceOf(current[path]))
+		add := func(d goDeclaration) {
+			d.path = path
+			changed[d.repo] = append(changed[d.repo], d)
+		}
 		for key, d := range after {
 			prior, had := before[key]
 			d.moved = !had
 			if !had || prior.detail != d.detail {
-				changed = append(changed, d)
+				add(d)
 			}
 			if had && prior.detail != d.detail {
-				changed = append(changed, prior)
+				add(prior)
 			}
 		}
 		for key, d := range before {
 			if _, still := after[key]; !still {
 				d.moved = true
-				changed = append(changed, d)
+				add(d)
 			}
 		}
-		if len(changed) > 0 {
-			o.changes(path, changed)
-		}
+	}
+	for _, repo := range slices.Sorted(maps.Keys(changed)) {
+		o.changes(repo, changed[repo])
 	}
 	if len(o.batch) > 0 && !r.applyReindexEdges(o.batch) {
 		return nil
@@ -120,47 +128,71 @@ func (r *Resolver) reopenGoCallsLocked(paths []string) []*graph.Edge {
 	return o.edges
 }
 
-func (o *goReopen) changes(path string, changed []goDeclaration) {
-	dir := filePathDir(path)
+// changes reopens the calls the changed declarations of one repository can
+// move. Its reads grow with the depth of embedding, not with the files.
+func (o *goReopen) changes(repo string, changed []goDeclaration) {
 	if o.r.goReopened == nil {
 		o.r.goReopened = map[string]struct{}{}
 	}
-	repo := changed[0].repo
-	types := map[string]bool{}    // whose methods or fields changed
+	types := map[string]bool{}    // IDs of those whose methods or fields changed
 	fields := map[string]bool{}   // with another type
 	results := map[string]bool{}  // functions with another result
 	existing := map[string]bool{} // types added or removed
 	moved := map[string]bool{}    // methods some type gained or lost
 	names := map[string]bool{}    // methods an interface call can move for
+	resultIn := map[string]bool{} // directory and name of the functions
+	var lookup, embeds []string
+	inDir := map[string]bool{} // directory and name of the types
+	use := func(d goDeclaration, name string) {
+		types[d.path+"::"+name] = true // one the edit removed has no node
+		inDir[filePathDir(d.path)+"\x00"+name] = true
+		lookup = append(lookup, name)
+	}
 	for _, d := range changed {
 		switch d.kind {
 		case graph.KindMethod:
-			types[d.receiver], moved[d.name] = true, true
+			use(d, d.receiver)
+			moved[d.name] = true
 		case graph.KindField:
-			types[d.receiver], fields[d.name] = true, true
+			use(d, d.receiver)
+			fields[d.name] = true
 		case graph.KindFunction:
 			results[d.name] = true
+			resultIn[filePathDir(d.path)+"\x00"+d.name] = true
 		default:
-			types[d.name] = true
+			use(d, d.name)
 			if d.moved {
 				existing[d.name] = true
 			}
 			for _, m := range d.methods {
 				moved[m] = true
 			}
-			for _, id := range o.methods(o.typeIDs(d.embeds, repo, ""), repo) {
-				moved[goMemberName(id)] = true
-			}
+			embeds = append(embeds, d.embeds...)
 		}
+	}
+	for i, name := range embeds { // spelled as in graph.MetaEmbeds
+		embeds[i] = name[strings.LastIndexByte(name, '.')+1:]
+	}
+	var embedded []string
+	declared := o.typesNamed(slices.Concat(lookup, embeds), repo)
+	for _, name := range embeds {
+		for _, n := range declared[name] {
+			embedded = append(embedded, n.ID)
+		}
+	}
+	for _, id := range o.methods(embedded, repo) {
+		moved[goMemberName(id)] = true
 	}
 
 	// The changed types' methods, and those of the types that embed them.
-	owners := o.typeIDs(slices.Collect(maps.Keys(types)), repo, dir)
-	for name := range types { // one the edit removed has no node
-		if id := path + "::" + name; !slices.Contains(owners, id) {
-			owners = append(owners, id)
+	for _, name := range lookup {
+		for _, n := range declared[name] {
+			if inDir[filePathDir(n.FilePath)+"\x00"+name] {
+				types[n.ID] = true
+			}
 		}
 	}
+	owners := slices.Sorted(maps.Keys(types))
 	visited := map[string]bool{}
 	var methods []string
 	for depth := 0; depth < maxGoEmbedDepth && len(owners) > 0; depth++ {
@@ -184,27 +216,30 @@ func (o *goReopen) changes(path string, changed []goDeclaration) {
 
 	// Calls of these names: bound to one of the methods, or still unresolved.
 	var targets []string
+	callable := o.named(slices.Collect(maps.Keys(names)), repo)
 	for name := range names {
 		targets = append(targets, graph.UnresolvedNameCandidateIDsForName(name, repo)...)
-		for _, n := range o.r.graph.FindNodesByNameInRepo(name, repo) {
-			if n.Kind == graph.KindMethod && n.Language == "go" {
+		for _, n := range callable[name] {
+			if n.Kind == graph.KindMethod {
 				targets = append(targets, n.ID)
 			}
 		}
 	}
-	for id, edges := range o.r.graph.GetInEdgesByNodeIDs(targets) {
-		name := goMemberName(id)
-		for _, e := range edges {
-			receiver := edgeReceiverType(e)
-			switch {
-			case graph.IsUnresolvedTarget(id):
-				function, _ := goReceiverFunc(e)
-				if receiver != "" || function != "" || e.Meta["recv_field"] != nil {
+	if len(targets) > 0 {
+		for id, edges := range o.r.graph.GetInEdgesByNodeIDs(targets) {
+			name := goMemberName(id)
+			for _, e := range edges {
+				receiver := edgeReceiverType(e)
+				switch {
+				case graph.IsUnresolvedTarget(id):
+					function, _ := goReceiverFunc(e)
+					if receiver != "" || function != "" || e.Meta["recv_field"] != nil {
+						o.reopen(e, name)
+					}
+				case e.Meta["dispatch"] == "interface",
+					moved[name] && (e.Origin == graph.OriginASTInferred || !strings.HasSuffix(id, "::"+receiver+"."+name)):
 					o.reopen(e, name)
 				}
-			case e.Meta["dispatch"] == "interface",
-				moved[name] && (e.Origin == graph.OriginASTInferred || !strings.HasSuffix(id, "::"+receiver+"."+name)):
-				o.reopen(e, name)
 			}
 		}
 	}
@@ -212,15 +247,21 @@ func (o *goReopen) changes(path string, changed []goDeclaration) {
 	// Calls on the result of a changed function, through a changed field, or
 	// on a type that was missing or is now.
 	targets = targets[:0]
-	importPath := strings.TrimPrefix(strings.TrimPrefix(dir, repo), "/")
-	if importPath = strings.TrimSuffix(o.r.goModules[repo]+"/"+importPath, "/"); importPath == o.r.goModules[repo]+"/." {
-		importPath = o.r.goModules[repo]
+	lookup = slices.Collect(maps.Keys(results))
+	for name := range existing {
+		lookup = append(lookup, name, "New"+name)
 	}
-	for name := range results {
+	made := o.named(lookup, repo)
+	for key := range resultIn {
+		dir, name, _ := strings.Cut(key, "\x00")
+		importPath := strings.TrimPrefix(strings.TrimPrefix(dir, repo), "/")
+		if importPath = strings.TrimSuffix(o.r.goModules[repo]+"/"+importPath, "/"); importPath == o.r.goModules[repo]+"/." {
+			importPath = o.r.goModules[repo]
+		}
 		targets = append(targets, graph.UnresolvedNameCandidateIDsForName(name, repo)...)
 		targets = append(targets, graph.UnresolvedNameCandidateIDsForName("extern::"+importPath+"::"+name, repo)...)
-		for _, n := range o.r.graph.FindNodesByNameInRepo(name, repo) {
-			if n.Kind == graph.KindFunction && n.Language == "go" && filePathDir(n.FilePath) == dir {
+		for _, n := range made[name] {
+			if n.Kind == graph.KindFunction && filePathDir(n.FilePath) == dir {
 				targets = append(targets, n.ID)
 			}
 		}
@@ -228,16 +269,17 @@ func (o *goReopen) changes(path string, changed []goDeclaration) {
 	for name := range existing {
 		for _, use := range []string{name, "New" + name} {
 			targets = append(targets, graph.UnresolvedNameCandidateIDsForName(use, repo)...)
-			for _, n := range o.r.graph.FindNodesByNameInRepo(use, repo) {
-				if n.Language == "go" {
-					targets = append(targets, n.ID)
-				}
+			for _, n := range made[use] {
+				targets = append(targets, n.ID)
 			}
 		}
 	}
 	callers := o.members(targets, graph.EdgeCalls, graph.EdgeReferences, graph.EdgeTypedAs, graph.EdgeInstantiates)
 	if len(fields) > 0 {
 		callers = append(callers, methods...)
+	}
+	if len(callers) == 0 {
+		return
 	}
 	slices.Sort(callers)
 	for _, edges := range o.r.graph.GetOutEdgesByNodeIDs(slices.Compact(callers)) {
@@ -251,18 +293,26 @@ func (o *goReopen) changes(path string, changed []goDeclaration) {
 	}
 }
 
-// typeIDs returns the Go types called one of names, spelled as in
-// graph.MetaEmbeds, in directory dir or, when that is empty, in any.
-func (o *goReopen) typeIDs(names []string, repo, dir string) (ids []string) {
-	for _, name := range names {
-		for _, n := range o.r.graph.FindNodesByNameInRepo(name[strings.LastIndexByte(name, '.')+1:], repo) {
-			if n.Language == "go" && (n.Kind == graph.KindType || n.Kind == graph.KindInterface) &&
-				(dir == "" || filePathDir(n.FilePath) == dir) {
-				ids = append(ids, n.ID)
+// named returns the Go nodes called one of names, by name.
+func (o *goReopen) named(names []string, repo string) map[string][]*graph.Node {
+	if len(names) == 0 {
+		return nil
+	}
+	slices.Sort(names)
+	return graph.FindNodesByNamesInRepoLanguages(o.r.graph, slices.Compact(names), repo, []string{"go"})
+}
+
+// typesNamed is named without what is not a type.
+func (o *goReopen) typesNamed(names []string, repo string) map[string][]*graph.Node {
+	types := map[string][]*graph.Node{}
+	for name, nodes := range o.named(names, repo) {
+		for _, n := range nodes {
+			if n.Kind == graph.KindType || n.Kind == graph.KindInterface {
+				types[name] = append(types[name], n)
 			}
 		}
 	}
-	return ids
+	return types
 }
 
 // methods returns the methods declared on types. They are read from the nodes
@@ -282,29 +332,33 @@ func (o *goReopen) methods(types []string, repo string) (ids []string) {
 			}
 		}
 	}
+	var files []string
+	for _, id := range types {
+		dir := filePathDir(id[:strings.LastIndex(id, "::")])
+		if o.declared[dir] == nil {
+			o.declared[dir] = map[string][]string{}
+			files = append(files, o.files[dir]...)
+		}
+	}
+	if len(files) > 0 {
+		var nodes []*graph.Node
+		if finder, ok := o.r.graph.(graph.NodesInFilesByKindFinder); ok {
+			nodes = finder.NodesInFilesByKind(files, []graph.NodeKind{graph.KindMethod})
+		} else {
+			for _, in := range o.r.graph.GetFileNodesByPaths(files) {
+				nodes = append(nodes, in...)
+			}
+		}
+		for _, n := range nodes {
+			if byType := o.declared[filePathDir(n.FilePath)]; n.Kind == graph.KindMethod && byType != nil {
+				receiver := stripGoTypeArgs(nodeReceiverType(n))
+				byType[receiver] = append(byType[receiver], n.ID)
+			}
+		}
+	}
 	for _, id := range types {
 		i := strings.LastIndex(id, "::")
-		dir := filePathDir(id[:i])
-		byType, read := o.declared[dir]
-		if !read {
-			byType = map[string][]string{}
-			var nodes []*graph.Node
-			if finder, ok := o.r.graph.(graph.NodesInFilesByKindFinder); ok {
-				nodes = finder.NodesInFilesByKind(o.files[dir], []graph.NodeKind{graph.KindMethod})
-			} else {
-				for _, in := range o.r.graph.GetFileNodesByPaths(o.files[dir]) {
-					nodes = append(nodes, in...)
-				}
-			}
-			for _, n := range nodes {
-				if n.Kind == graph.KindMethod {
-					receiver := stripGoTypeArgs(nodeReceiverType(n))
-					byType[receiver] = append(byType[receiver], n.ID)
-				}
-			}
-			o.declared[dir] = byType
-		}
-		ids = append(ids, byType[id[i+2:]]...)
+		ids = append(ids, o.declared[filePathDir(id[:i])][id[i+2:]]...)
 	}
 	return ids
 }
