@@ -1,36 +1,35 @@
 name: check
 on:
   push:
-    branches: [ci-check-7]
+    branches: [ci-check-8]
 permissions:
   contents: read
 jobs:
-  indexer:
+  pause:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
-        part: [0, 1, 2, 3, 4, 5, 6]
-    name: indexer-${{ matrix.shard }}-${{ matrix.part }}
+        ref: [main, mine]
+        copy: [1, 2]
+    name: pause-${{ matrix.ref }}-${{ matrix.copy }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.ref == 'main' && '88bbbe8edd7596b4cf5527c568707db88bcf977e' || github.sha }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with: {go-version-file: go.mod}
-      - run: go test -trimpath -c -o /tmp/g.test -tags gortex_indexer_sharded,gortex_indexer_shard${{ matrix.shard }} ./internal/indexer
+      - run: |
+          grep -c 'workerCtx.Err() != nil' internal/indexer/track_naming.go || true
+          go test -trimpath -c -o /tmp/g.test -tags gortex_indexer_sharded,gortex_indexer_shard2 ./internal/indexer
       - run: |
           cd internal/indexer
-          /tmp/g.test -test.list '.*' | grep -E '^(Test|Example|Fuzz)' > /tmp/all
-          awk -v p=${{ matrix.part }} 'NR%7==p' /tmp/all > /tmp/mine
-          test -s /tmp/mine
-          echo "COUNT running $(wc -l < /tmp/mine) of $(wc -l < /tmp/all) tests"
-          /tmp/g.test -test.timeout 40m -test.run "^($(paste -sd'|' /tmp/mine))\$"
-  rest:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with: {go-version-file: go.mod}
-      - run: go vet ./internal/indexer/
-      - run: go test -trimpath $(go list ./internal/indexer/... | grep -v 'internal/indexer$')
+          t='^TestContractBaselinePauseHoldsForAWaitingRequest$'
+          /tmp/g.test -test.list "$t"
+          run() { /tmp/g.test -test.timeout 12m -test.v -test.count 75 -test.run "$t" > /tmp/$1.log 2>&1 || true
+            echo "COUNT $1 pass=$(grep -c -- '--- PASS' /tmp/$1.log) fail=$(grep -c -- '--- FAIL' /tmp/$1.log)"; grep -A6 -- '--- FAIL' /tmp/$1.log | head -20 || true; }
+          run quiet
+          for i in 1 2 3 4 5 6 7 8; do (while :; do :; done) & done
+          run busy
+          kill $(jobs -p)
