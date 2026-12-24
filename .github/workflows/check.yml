@@ -1,0 +1,24 @@
+name: check
+on:
+  push:
+    branches: ["ci-check-q-inline"]
+permissions:
+  contents: read
+jobs:
+  q:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: "fix/inline-route-handlers", fetch-depth: 4}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version-file: go.mod}
+      - run: |
+          set +e
+          show() { grep -E '^\s*--- FAIL|_test.go:[0-9]+:|^panic|^#|expected|actual|^\s+[-+]\(' "$1" | cut -c1-260 | head -${2:-60}; }
+          go vet ./internal/contracts
+          go test -trimpath -v ./internal/contracts > /tmp/a.log 2>&1; echo "== contracts exit $?"; show /tmp/a.log
+          go test -trimpath -v -run 'Route|Contract|Handler|ExtractorVersion|StaleLangs' ./internal/indexer > /tmp/b.log 2>&1; echo "== indexer exit $?"; grep -cE '^--- PASS' /tmp/b.log; show /tmp/b.log
+          sed -i 's/if syntax.hasInlineHandler(m\[0\], handlerTrail) {/if false {/' internal/contracts/http.go; git diff --stat
+          go test -trimpath -v -run 'InlineHandler' ./internal/contracts > /tmp/c.log 2>&1; echo "== contracts without exit $?"; show /tmp/c.log
+          go test -trimpath -v -run 'TestJSRouteOwner' ./internal/indexer > /tmp/d.log 2>&1; echo "== indexer without exit $?"; show /tmp/d.log
