@@ -1,0 +1,27 @@
+name: check
+on:
+  push:
+    branches: [ci-check-13]
+permissions:
+  contents: read
+jobs:
+  quick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version-file: go.mod}
+      - run: go vet ./internal/mcp ./internal/indexer
+      - run: |
+          go test -trimpath -c -o /tmp/m.test ./internal/mcp
+          go test -trimpath -c -o /tmp/i.test ./internal/indexer
+          R='SearchText|TextSearch|BaseSelector|SearcherServes|CheckoutSearcher|CheckoutText|Grep'
+          set +e
+          echo "== with the fix"
+          (cd internal/mcp && /tmp/m.test -test.v -test.run "$R" > /tmp/m.log 2>&1; echo "mcp exit $?"); grep -cE '^--- PASS' /tmp/m.log; grep -E '^(\s*--- FAIL|FAIL|panic)|_test.go:[0-9]+:' /tmp/m.log | head -60
+          (cd internal/indexer && /tmp/i.test -test.v -test.run "$R" > /tmp/i.log 2>&1; echo "indexer exit $?"); grep -cE '^--- PASS' /tmp/i.log; grep -E '^(\s*--- FAIL|FAIL|panic)|_test.go:[0-9]+:' /tmp/i.log | head -40
+          echo "== without passing the folders on"
+          sed -i 's/return splitPathFilterForRepos(p.filter, append(slices.Clone(p.repoPrefixes), repoPrefix))/_ = slices.Clone(p.repoPrefixes); return nil, nil/' internal/mcp/view_search_text.go
+          git diff --stat
+          (cd internal/mcp && go test -trimpath -v -run 'AppliesPathBeforeLimit' . 2>&1 | grep -E '^\s*(---|ok|FAIL|Error)' | head -40)
