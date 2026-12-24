@@ -1,0 +1,66 @@
+name: check
+on:
+  push:
+    branches: [ci-check-12]
+permissions:
+  contents: read
+jobs:
+  quick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version-file: go.mod}
+      - run: go vet ./internal/parser/languages ./internal/indexer
+      - run: go test -trimpath ./internal/parser/... 2>&1 | grep -v "no test files" | tail -60; exit ${PIPESTATUS[0]}
+      - if: always()
+        run: go test -trimpath -v -run 'Cpp|ExtractorVersion' ./internal/indexer 2>&1 | grep -E "^(---|===|ok|FAIL|panic)|_test.go|Error" | grep -v "=== RUN" | tail -90; exit ${PIPESTATUS[0]}
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {fetch-depth: 0}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version-file: go.mod}
+      - run: |
+          git clone -q --depth 1 https://github.com/duckdb/duckdb.git /tmp/duckdb
+          git -C /tmp/duckdb rev-parse HEAD
+          find /tmp/duckdb/src -name '*.cpp' -o -name '*.hpp' | wc -l
+          go test -trimpath -c -o /tmp/new.test ./internal/indexer
+          git checkout -q 137d7a34c55fbf0129f9d00a1cfa6cd587e1294d -- internal/parser internal/indexer/extractor_version.go
+          rm -f internal/parser/languages/cpp_struct_test.go
+          go test -trimpath -c -o /tmp/old.test ./internal/indexer
+          cd internal/indexer
+          for i in 1 2 3; do for v in old new; do CPP_BENCH_DIR=/tmp/duckdb/src /tmp/$v.test -test.v -test.timeout 20m -test.run TestZZCppBench 2>&1 | grep -E "BENCH|FAIL|panic" | sed "s/^/$v /"; done; done
+          /tmp/old.test -test.v -test.run TestCppStructMethod 2>&1 | tail -40
+  resolver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version-file: go.mod}
+      - run: go test -trimpath $(go list ./... | grep -vE 'internal/(mcp|indexer|parser)($|/)|cmd/gortex$|/bench/') 2>&1 | grep -v "no test files" | grep -vE "^ok" | tail -80; exit ${PIPESTATUS[0]}
+  indexer:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+        part: [0, 1, 2, 3, 4, 5, 6]
+    name: indexer-${{ matrix.shard }}-${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version-file: go.mod}
+      - run: go test -trimpath -c -o /tmp/g.test -tags gortex_indexer_sharded,gortex_indexer_shard${{ matrix.shard }} ./internal/indexer
+      - run: |
+          cd internal/indexer
+          /tmp/g.test -test.list '.*' | grep -E '^(Test|Example|Fuzz)' > /tmp/all
+          awk -v p=${{ matrix.part }} 'NR%7==p' /tmp/all > /tmp/mine
+          test -s /tmp/mine
+          echo "COUNT running $(wc -l < /tmp/mine) of $(wc -l < /tmp/all) tests"
+          /tmp/g.test -test.timeout 40m -test.run "^($(paste -sd'|' /tmp/mine))\$"
