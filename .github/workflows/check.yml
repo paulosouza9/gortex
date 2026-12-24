@@ -1,0 +1,40 @@
+name: check
+on:
+  push:
+    branches: [ci-check-14]
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version-file: go.mod}
+      - run: |
+          for r in honojs/hono fastify/fastify calcom/cal.com; do git clone -q --depth 1 https://github.com/$r /tmp/repos/$(basename $r); git -C /tmp/repos/$(basename $r) log -1 --format="$r %h"; done
+      - name: tests
+        run: |
+          go vet ./internal/contracts
+          go test -trimpath -c -o /tmp/new.test ./internal/contracts
+          set +e
+          (cd internal/contracts && /tmp/new.test -test.v > /tmp/new.log 2>&1; echo "contracts exit $?")
+          grep -cE '^--- PASS' /tmp/new.log; grep -E '^\s*--- FAIL|^FAIL|^panic|_test.go:[0-9]+:' /tmp/new.log | head -80
+      - name: before and after on real projects
+        run: |
+          set +e
+          sed -i 's/if lang != "typescript" \&\& lang != "javascript" {/if true {/' internal/contracts/js_comments.go
+          git diff --stat
+          go test -trimpath -vet=off -c -o /tmp/old.test ./internal/contracts
+          (cd internal/contracts && /tmp/old.test -test.v -test.run 'InComments|AfterCommentMarkers' > /tmp/oldt.log 2>&1; echo "old exit $?"); grep -cE '^\s+--- FAIL' /tmp/oldt.log; grep -E '^--- ' /tmp/oldt.log
+          for n in hono fastify cal.com; do
+            for i in 1 2 3; do for v in old new; do ZZ_ROOT=/tmp/repos/$n ZZ_OUT=/tmp/$n.$v.txt /tmp/$v.test -test.run ZZRealRepos | grep ZZ | sed "s/^/$v /"; done; done
+            echo "== $n: gone / added"; diff /tmp/$n.old.txt /tmp/$n.new.txt | grep -c '^<'; diff /tmp/$n.old.txt /tmp/$n.new.txt | grep -c '^>'
+            diff /tmp/$n.old.txt /tmp/$n.new.txt | grep '^[<>]' | head -60
+          done
+      - name: is every removed one in a comment
+        run: |
+          for n in hono fastify cal.com; do
+            diff /tmp/$n.old.txt /tmp/$n.new.txt | grep '^<' | sed -E 's/.* ([^ ]+):([0-9]+)$/\1 \2/' | while read -r f l; do sed -n "${l}p" "/tmp/repos/$n/$f"; done | cut -c1-110 | sort | uniq -c | sort -rn | head -70
+          done
