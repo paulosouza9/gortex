@@ -112,6 +112,11 @@ func (a *prefixStatAllowance) observeNaming(ctx context.Context, root string, re
 		if err := ctx.Err(); err != nil {
 			return trackNamingFacts{}, err
 		}
+		// The worker's own timer can fire before ctx's. Git was then cut off, so
+		// a missing inventory doesn't mean that root is no Git repository.
+		if err := workerCtx.Err(); err != nil {
+			return trackNamingFacts{}, err
+		}
 		return facts, facts.err
 	}
 }

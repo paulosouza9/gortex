@@ -79,3 +79,27 @@ func TestIdentityBudgetExtendsOnlyItsCaller(t *testing.T) {
 		require.ErrorIs(t, (<-stuck).err, context.DeadlineExceeded)
 	})
 }
+
+// lateTimerContext has a deadline that its own timer never reports, as for a
+// caller whose worker's timer fired first.
+type lateTimerContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c lateTimerContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+// Naming discovery ignores a failed Git inventory, because a root need not be a
+// Git repository. When the worker's deadline cut Git off, its facts must not be
+// accepted, or a linked worktree is named as if it were an ordinary directory.
+func TestNamingCutOffByItsWorkerDeadlineIsRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var allowance prefixStatAllowance
+		ctx := lateTimerContext{t.Context(), time.Now().Add(time.Second)}
+		_, err := allowance.observeNaming(ctx, "family", func(ctx context.Context, root string) trackNamingFacts {
+			<-ctx.Done() // Git is killed at the discovery deadline
+			return trackNamingFacts{canonical: root}
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+}
