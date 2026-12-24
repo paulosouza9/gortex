@@ -5294,7 +5294,7 @@ func (mi *MultiIndexer) GrepTextForReposPaths(query string, repoAllow map[string
 		if idx == nil {
 			return nil
 		}
-		prefixes, inScope := effectivePathPrefixes(prefix, sharedPathPrefixes, perRepoPathPrefixes)
+		prefixes, inScope := EffectivePathPrefixes(prefix, sharedPathPrefixes, perRepoPathPrefixes)
 		if !inScope {
 			return nil
 		}
@@ -5308,7 +5308,7 @@ func (mi *MultiIndexer) GrepTextForReposPaths(query string, repoAllow map[string
 	jobs := mi.grepRepoJobs(repoAllow)
 	out := make([]trigram.Match, 0, len(jobs)*8)
 	for _, j := range jobs {
-		prefixes, inScope := effectivePathPrefixes(j.prefix, sharedPathPrefixes, perRepoPathPrefixes)
+		prefixes, inScope := EffectivePathPrefixes(j.prefix, sharedPathPrefixes, perRepoPathPrefixes)
 		if !inScope {
 			continue
 		}
@@ -5324,7 +5324,7 @@ func (mi *MultiIndexer) GrepTextForReposPaths(query string, repoAllow map[string
 	return out
 }
 
-// effectivePathPrefixes resolves one repo's in-search path restriction
+// EffectivePathPrefixes resolves one repo's in-search path restriction
 // and whether the repo participates in the search at all. The bool is
 // false — skip the repo — when every filter is repo-qualified (shared
 // is empty) and none of them names this repo: searching it unscoped
@@ -5336,7 +5336,7 @@ func (mi *MultiIndexer) GrepTextForReposPaths(query string, repoAllow map[string
 // with no qualified entry applies just the shared set; a repo WITH a
 // qualified entry applies the union, matching the additive semantics
 // of the expanded post-filter.
-func effectivePathPrefixes(repo string, shared []string, perRepo map[string][]string) ([]string, bool) {
+func EffectivePathPrefixes(repo string, shared []string, perRepo map[string][]string) ([]string, bool) {
 	if len(perRepo) == 0 {
 		return shared, true
 	}
@@ -5425,7 +5425,7 @@ func (mi *MultiIndexer) GrepRegexpForRepos(pattern, pathPrefix string, repoAllow
 // repo's perRepoLimit cut — so "Closes #827" holds for regexp queries
 // too, not just literals (#845). When every filter is repo-qualified,
 // a repo none of them names is skipped outright, not searched
-// unscoped (see effectivePathPrefixes).
+// unscoped (see EffectivePathPrefixes).
 func (mi *MultiIndexer) GrepRegexpForReposPaths(pattern string, repoAllow map[string]bool, sharedPathPrefixes []string, perRepoPathPrefixes map[string][]string, perRepoLimit int) ([]trigram.Match, error) {
 	if mi == nil || pattern == "" {
 		return nil, nil
@@ -5435,7 +5435,7 @@ func (mi *MultiIndexer) GrepRegexpForReposPaths(pattern string, repoAllow map[st
 		if idx == nil {
 			return nil, nil
 		}
-		prefixes, inScope := effectivePathPrefixes(prefix, sharedPathPrefixes, perRepoPathPrefixes)
+		prefixes, inScope := EffectivePathPrefixes(prefix, sharedPathPrefixes, perRepoPathPrefixes)
 		if !inScope {
 			return nil, nil
 		}
@@ -5449,7 +5449,7 @@ func (mi *MultiIndexer) GrepRegexpForReposPaths(pattern string, repoAllow map[st
 	jobs := mi.grepRepoJobs(repoAllow)
 	out := make([]trigram.Match, 0, len(jobs)*8)
 	for _, j := range jobs {
-		prefixes, inScope := effectivePathPrefixes(j.prefix, sharedPathPrefixes, perRepoPathPrefixes)
+		prefixes, inScope := EffectivePathPrefixes(j.prefix, sharedPathPrefixes, perRepoPathPrefixes)
 		if !inScope {
 			continue
 		}
