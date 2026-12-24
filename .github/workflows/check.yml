@@ -1,0 +1,27 @@
+name: race
+on:
+  push:
+    branches: [ci-check-race]
+permissions:
+  contents: read
+jobs:
+  race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix: {part: [0, 1, 2, 3, 4]}
+    env: {GOTOOLCHAIN: local}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: "fix/lsp-spool-files"}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version-file: go.mod}
+      - run: |
+          set +e
+          go test -race -trimpath -gcflags=modernc.org/sqlite/lib=-race=false -gcflags=modernc.org/libc/...=-race=false -c -o t.bin ./internal/resolver 2> build.log || { tail -20 build.log; exit 1; }
+          cd ./internal/resolver
+          "$GITHUB_WORKSPACE/t.bin" -test.list '.*' | grep -E '^(Test|Example|Fuzz)' | awk 'NR%5=='${{matrix.part}} > /tmp/names; wc -l /tmp/names
+          "$GITHUB_WORKSPACE/t.bin" -test.timeout 40m -test.run "^($(paste -sd'|' /tmp/names))\$" > /tmp/out 2>&1; code=$?
+          grep -E '^\s*--- FAIL|_test.go:[0-9]+:|DATA RACE|^panic|^ok|^PASS|^FAIL' /tmp/out | head -60
+          echo "exit $code"; exit $code
