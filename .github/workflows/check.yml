@@ -1,0 +1,66 @@
+name: check
+on:
+  push:
+    branches: [ci-check]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{"ref": "ci-all-2912", "pkg": "indexer", "shard": 1}, {"ref": "ci-all-2912", "pkg": "indexer", "shard": 2}, {"ref": "ci-all-2912", "pkg": "mcp", "shard": 1}, {"ref": "ci-all-2912", "pkg": "mcp", "shard": 2}]
+    name: build ${{ matrix.ref }} ${{ matrix.pkg }}-${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: "${{ matrix.ref }}"}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version-file: go.mod}
+      - run: go vet ./internal/${{ matrix.pkg }}
+      - run: go test -trimpath -c -o g.test -tags gortex_${{ matrix.pkg }}_sharded,gortex_${{ matrix.pkg }}_shard${{ matrix.shard }} ./internal/${{ matrix.pkg }}
+      - id: n
+        run: echo "n=$(echo '${{ matrix.ref }}' | tr '/' '_')-${{ matrix.pkg }}-${{ matrix.shard }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with: {name: "${{ steps.n.outputs.n }}", path: g.test, retention-days: 1, compression-level: 1}
+  run:
+    needs: build
+    if: always()
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{"ref": "ci-all-2912", "pkg": "indexer", "shard": 1, "part": 0}, {"ref": "ci-all-2912", "pkg": "indexer", "shard": 1, "part": 1}, {"ref": "ci-all-2912", "pkg": "indexer", "shard": 1, "part": 2}, {"ref": "ci-all-2912", "pkg": "indexer", "shard": 1, "part": 3}, {"ref": "ci-all-2912", "pkg": "indexer", "shard": 2, "part": 0}, {"ref": "ci-all-2912", "pkg": "indexer", "shard": 2, "part": 1}, {"ref": "ci-all-2912", "pkg": "indexer", "shard": 2, "part": 2}, {"ref": "ci-all-2912", "pkg": "indexer", "shard": 2, "part": 3}, {"ref": "ci-all-2912", "pkg": "mcp", "shard": 1, "part": 0}, {"ref": "ci-all-2912", "pkg": "mcp", "shard": 1, "part": 1}, {"ref": "ci-all-2912", "pkg": "mcp", "shard": 1, "part": 2}, {"ref": "ci-all-2912", "pkg": "mcp", "shard": 1, "part": 3}, {"ref": "ci-all-2912", "pkg": "mcp", "shard": 2, "part": 0}, {"ref": "ci-all-2912", "pkg": "mcp", "shard": 2, "part": 1}, {"ref": "ci-all-2912", "pkg": "mcp", "shard": 2, "part": 2}, {"ref": "ci-all-2912", "pkg": "mcp", "shard": 2, "part": 3}]
+    name: ${{ matrix.ref }} ${{ matrix.pkg }}-${{ matrix.shard }}-${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: "${{ matrix.ref }}"}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version-file: go.mod, cache: false}
+      - id: n
+        run: echo "n=$(echo '${{ matrix.ref }}' | tr '/' '_')-${{ matrix.pkg }}-${{ matrix.shard }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with: {name: "${{ steps.n.outputs.n }}", path: /tmp/t}
+      - run: |
+          chmod +x /tmp/t/g.test; cd internal/${{ matrix.pkg }}
+          /tmp/t/g.test -test.list '.*' | grep -E '^(Test|Example|Fuzz)' > /tmp/all
+          awk -v p=${{ matrix.part }} 'NR%4==p' /tmp/all > /tmp/mine
+          echo "running $(wc -l < /tmp/mine) of $(wc -l < /tmp/all) tests"
+          /tmp/t/g.test -test.timeout 40m -test.run "^($(paste -sd'|' /tmp/mine))\$"
+  rest:
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{"ref": "ci-all-2912"}]
+    name: rest ${{ matrix.ref }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: "${{ matrix.ref }}"}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version-file: go.mod}
+      - run: go test -trimpath $(go list ./internal/... | grep -vE 'internal/(mcp|indexer)$') 2>&1 | grep -v "no test files"
+
