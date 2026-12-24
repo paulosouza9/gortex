@@ -1,0 +1,20 @@
+name: check
+on:
+  push:
+    branches: ["ci-check-q-inline-route-handlers-2912"]
+permissions:
+  contents: read
+jobs:
+  q:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: "fix/inline-route-handlers-2912"}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version-file: go.mod}
+      - run: |
+          set +e
+          go test -trimpath -c -o /tmp/t.test ./internal/indexer && cd ./internal/indexer && echo "== with the change" && /tmp/t.test -test.v -test.run 'TestJSRouteOwner' > /tmp/a.log 2>&1; echo "exit $?"; grep -E '^\s*---|_test.go:[0-9]+:|^panic' /tmp/a.log | head -80
+          cd "$GITHUB_WORKSPACE"; sed -i 's/syntax.hasInlineHandler(m\[0\], handlerTrail)/false/' internal/contracts/http.go; git diff --stat; git diff | grep '^[-+]' | head -12
+          echo "== without"; cd ./internal/indexer; go test -trimpath -vet=off -v -run 'TestJSRouteOwner' . > /tmp/b.log 2>&1; echo "exit $?"; grep -E '^\s*---|_test.go:[0-9]+:|^panic|^#' /tmp/b.log | head -80
