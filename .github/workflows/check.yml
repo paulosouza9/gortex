@@ -1,0 +1,39 @@
+name: check
+on:
+  push:
+    branches: [ci-check-10]
+permissions:
+  contents: read
+jobs:
+  pause:
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [main, mine]
+        copy: [1, 2, 3, 4]
+    name: pause-${{ matrix.ref }}-${{ matrix.copy }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.ref == 'main' && '137d7a34c55fbf0129f9d00a1cfa6cd587e1294d' || github.sha }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version-file: go.mod}
+      - run: |
+          python3 - <<'P'
+          p='internal/indexer/contract_receipt_rebuild_test.go'; s=open(p).read()
+          i=s.index('func TestContractBaselinePauseHoldsForAWaitingRequest'); a='	admitted, err := reconcile('
+          j=s.index(a,i)
+          s=s[:j]+'	before, _, berr := f.store.AtGeneration(0).ContractInputStateContext(t.Context(), "repo-a", "")\n	t.Logf("ACCEPTED=%v err=%v", before.Accepted, berr)\n'+s[j:]
+          open(p,'w').write(s)
+          P
+          git diff | cat
+          go vet -tags gortex_indexer_sharded,gortex_indexer_shard2 ./internal/indexer
+          go test -trimpath -c -o /tmp/g.test -tags gortex_indexer_sharded,gortex_indexer_shard2 ./internal/indexer
+      - run: |
+          cd internal/indexer
+          t='^TestContractBaselinePauseHoldsForAWaitingRequest$'
+          /tmp/g.test -test.timeout 20m -test.v -test.count 250 -test.run "$t" > /tmp/q.log 2>&1 || true
+          awk '/ACCEPTED=/{match($0,/ACCEPTED=[a-z]+/); a=substr($0,RSTART,RLENGTH)} /^--- (PASS|FAIL)/{n[a" "$2]++} END{for(k in n) print "COUNT "k" "n[k]}' /tmp/q.log
+          grep -E "contract_receipt_rebuild_test.go:[0-9]+|Error:" /tmp/q.log | grep -v ACCEPTED | sort | uniq -c | head
