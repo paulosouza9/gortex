@@ -1,0 +1,26 @@
+name: check
+on:
+  push:
+    branches: ["ci-check-rep"]
+permissions:
+  contents: read
+jobs:
+  rep:
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ["23c7e0ade304c4ccd070d52d0b3dc96ca43d3e26", "6f0dc261580a5035af2673f13f2564461381454f"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: "${{ matrix.ref }}"}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version-file: go.mod}
+      - run: |
+          set +e
+          go test -trimpath -c -o /tmp/t.test ./internal/mcp || exit 1
+          cd ./internal/mcp
+          for i in 1 2 3 4 5 6; do ( while :; do :; done ) & done
+          for i in $(seq 150); do /tmp/t.test -test.run '^TestResolveFilePath_WorkspaceRelativeNestedWorktree$' > /tmp/a.log 2>&1 && echo ok || { echo FAILED; grep -E '^\s*--- FAIL|_test.go:[0-9]+:|testing.go:[0-9]+:|^panic' /tmp/a.log | head -6; }; done > /tmp/all.log
+          kill $(jobs -p); echo "ok $(grep -c '^ok' /tmp/all.log) failed $(grep -c '^FAILED' /tmp/all.log)"; grep -v '^ok' /tmp/all.log | head -40
