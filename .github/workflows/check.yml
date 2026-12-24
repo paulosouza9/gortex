@@ -1,0 +1,36 @@
+name: check
+on:
+  push:
+    branches: ["ci-check-q-2912"]
+permissions:
+  contents: read
+jobs:
+  q:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {ref: fix/worktree-search-path-2912, pkgs: ./internal/mcp, rx: 'AppliesPathBeforeLimit|SearchText|TextSearch', undo: search}
+          - {ref: fix/route-comments-2912, pkgs: ./internal/contracts, rx: '.', undo: comments}
+          - {ref: fix/inline-route-handlers-2912, pkgs: ./internal/contracts, rx: '.', undo: inline}
+          - {ref: fix/inline-route-handlers-2912, pkgs: ./internal/indexer, rx: 'Route|Contract|Handler|ExtractorVersion|StaleLangs', undo: inline}
+    name: q ${{ matrix.ref }} ${{ matrix.pkgs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: "${{ matrix.ref }}"}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version-file: go.mod}
+      - run: |
+          set +e
+          show() { grep -cE '^--- PASS' "$1"; grep -E '^\s*--- FAIL|_test.go:[0-9]+:|^panic|^#|expected|actual|^\s+[-+]\(' "$1" | cut -c1-260 | head -70; }
+          go vet ${{ matrix.pkgs }}; echo "== vet exit $?"
+          go test -trimpath -v -run '${{ matrix.rx }}' ${{ matrix.pkgs }} > /tmp/a.log 2>&1; echo "== with exit $?"; show /tmp/a.log
+          case ${{ matrix.undo }} in
+            search) sed -i 's/q.PathPrefixes, q.Limit/nil, q.Limit/; ' internal/indexer/checkout_text_search.go; sed -i 's/ForReposPaths(query, allow, shared, perRepo, limit)/ForReposPaths(query, allow, nil, nil, limit)/; s/shared, perRepo := paths.forRepo(prefix)/_, _ = paths.forRepo(prefix)/' internal/mcp/view_search_text.go;;
+            comments) sed -i 's/if s == nil || !s.parsed \&\& !commentPossibleAt(s.text, offset) {/if true {/' internal/contracts/js_syntax.go;;
+            inline) sed -i 's/if syntax.hasInlineHandler(m\[0\], handlerTrail) {/if false {/' internal/contracts/http.go;;
+          esac
+          git diff --stat
+          go test -trimpath -vet=off -v -run '${{ matrix.rx }}' ${{ matrix.pkgs }} > /tmp/b.log 2>&1; echo "== without exit $?"; show /tmp/b.log
