@@ -178,12 +178,12 @@ func TestCppExtractor_FactoryChainReceiver(t *testing.T) {
 	src := []byte("struct Widget { Widget withX() { return *this; } };\n" +
 		"Widget builder() { return Widget(); }\n" +
 		"void run() {\n" +
-		"  builder().withX().build();\n" +
+		"  builder().withX().other().build();\n" +
 		"}\n")
 	res, err := NewCppExtractor().Extract("w.cpp", src)
 	require.NoError(t, err)
 
-	var withX, build *graph.Edge
+	var withX, other, build *graph.Edge
 	for _, e := range res.Edges {
 		if e.Kind != graph.EdgeCalls {
 			continue
@@ -191,18 +191,23 @@ func TestCppExtractor_FactoryChainReceiver(t *testing.T) {
 		switch e.To {
 		case "unresolved::*.withX":
 			withX = e
+		case "unresolved::*.other":
+			other = e
 		case "unresolved::*.build":
 			build = e
 		}
 	}
 	require.NotNil(t, withX, "withX() call edge")
+	require.NotNil(t, other, "other() call edge")
 	require.NotNil(t, build, "build() call edge")
 	// builder() is a typed factory, so withX()'s receiver resolves to Widget.
 	assert.Equal(t, "Widget", withX.Meta["receiver_type"], "factory base resolves the chained receiver type")
-	// build()'s hop (withX) is not a typed node here, so the chain receiver
+	// withX() is a method of the struct and returns a Widget.
+	assert.Equal(t, "Widget", other.Meta["receiver_type"], "the struct's method types the next hop")
+	// build()'s hop (other) is declared nowhere, so the chain receiver
 	// expression is preserved for the graph-aware resolver to complete.
-	if got, _ := build.Meta["receiver_expr"].(string); got != "builder().withX()" {
-		t.Errorf("receiver_expr = %q, want builder().withX()", got)
+	if got, _ := build.Meta["receiver_expr"].(string); got != "builder().withX().other()" {
+		t.Errorf("receiver_expr = %q, want builder().withX().other()", got)
 	}
 }
 

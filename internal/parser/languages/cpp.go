@@ -171,10 +171,10 @@ func (e *CppExtractor) Extract(filePath string, src []byte) (*parser.ExtractionR
 				e.emitNamespace(m, filePath, fileID, result, seen)
 
 			case m.Captures["class.def"] != nil:
-				e.emitClass(m, filePath, fileID, src, result, seen)
+				e.emitClassOrStruct("class", m.Captures["class.name"].Text, m.Captures["class.def"], filePath, fileID, src, result, seen)
 
 			case m.Captures["struct.def"] != nil:
-				e.emitStruct(m, filePath, fileID, src, result, seen)
+				e.emitClassOrStruct("struct", m.Captures["struct.name"].Text, m.Captures["struct.def"], filePath, fileID, src, result, seen)
 
 			case m.Captures["enum.def"] != nil:
 				e.emitEnum(m, filePath, fileID, result, seen)
@@ -301,15 +301,15 @@ func (e *CppExtractor) emitNamespace(m parser.QueryResult, filePath, fileID stri
 	})
 }
 
-// emitClass emits the class node and walks its body inline for methods.
+// emitClassOrStruct emits the type node and walks its body inline for methods.
+// The two keywords differ only in default access, so both take the same path;
+// flavor ("class" or "struct") is kept on the node.
 // The inline body walk replaces legacy extractClassMethods and catches
 // declarators the outer function_definition query misses
 // (field_identifier, destructor_name, qualified_identifier).
-func (e *CppExtractor) emitClass(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
-	className := m.Captures["class.name"].Text
-	def := m.Captures["class.def"]
+func (e *CppExtractor) emitClassOrStruct(flavor, className string, def *parser.CapturedNode, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
 	classID := filePath + "::" + className
-	meta := map[string]any{"type_flavor": "class"}
+	meta := map[string]any{"type_flavor": flavor}
 	if ns := enclosingCppNamespace(def.Node, src); ns != "" {
 		meta["scope_ns"] = ns
 	}
@@ -437,6 +437,13 @@ func (e *CppExtractor) walkClassBody(classNode *sitter.Node, src []byte, filePat
 			continue
 		case "function_definition":
 			e.addMethodFromNode(child, src, filePath, fileID, className, classID, seen, result)
+		case "template_declaration":
+			// A member function template wraps its definition one level deeper.
+			for j, _nc := 0, int(child.NamedChildCount()); j < _nc; j++ {
+				if gc := child.NamedChild(j); gc.Type() == "function_definition" {
+					e.addMethodFromNode(gc, src, filePath, fileID, className, classID, seen, result)
+				}
+			}
 		case "field_declaration":
 			// Member/field type-use: a `Foo bar;` member references Foo.
 			// Attribute to the owning class node (the extractor doesn't
@@ -518,51 +525,6 @@ func cppReturnType(node *sitter.Node, src []byte) string {
 		rt = strings.TrimSpace(rt[:i])
 	}
 	return rt
-}
-
-func (e *CppExtractor) emitStruct(m parser.QueryResult, filePath, fileID string, src []byte, result *parser.ExtractionResult, seen map[string]bool) {
-	name := m.Captures["struct.name"].Text
-	def := m.Captures["struct.def"]
-	id := filePath + "::" + name
-	meta := map[string]any{"type_flavor": "struct"}
-	if !emitCppTypeNode(def.Node, id, name, filePath, fileID, def.StartLine+1, def.EndLine+1, meta, result, seen) {
-		return
-	}
-	e.emitCppStructFieldTypeUse(def.Node, id, filePath, src, result)
-}
-
-// emitCppStructFieldTypeUse walks a struct_specifier (or class_specifier)
-// body's direct field_declaration members and emits EdgeTypedAs from the
-// owning type node to each member's referenced type. Structs don't get
-// the inline method/field walk classes do, so this is the field-position
-// type-use pass for them. Methods nested in a struct are handled
-// elsewhere; only data members carry a `type` field here.
-func (e *CppExtractor) emitCppStructFieldTypeUse(structNode *sitter.Node, ownerID, filePath string, src []byte, result *parser.ExtractionResult) {
-	if structNode == nil {
-		return
-	}
-	var body *sitter.Node
-	for i, _nc := 0, int(structNode.NamedChildCount()); i < _nc; i++ {
-		child := structNode.NamedChild(i)
-		if child.Type() == "field_declaration_list" {
-			body = child
-			break
-		}
-	}
-	if body == nil {
-		return
-	}
-	typeSeen := make(map[string]bool)
-	for i, _nc := 0, int(body.NamedChildCount()); i < _nc; i++ {
-		child := body.NamedChild(i)
-		if child.Type() != "field_declaration" {
-			continue
-		}
-		line := int(child.StartPoint().Row) + 1
-		if tn := child.ChildByFieldName("type"); tn != nil {
-			emitCppTypeUseEdges(ownerID, tn.Content(src), filePath, line, result, typeSeen)
-		}
-	}
 }
 
 func (e *CppExtractor) emitEnum(m parser.QueryResult, filePath, fileID string, result *parser.ExtractionResult, seen map[string]bool) {
