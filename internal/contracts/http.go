@@ -654,7 +654,7 @@ func (h *HTTPExtractor) extract(
 
 	var out []Contract
 	fileConsts := &sameFileURLConsts{text: text}
-	comments := newJSComments(filePath, lang, text)
+	syntax := newJSSyntax(filePath, lang, text)
 
 	// C# ASP.NET attribute routing needs class context: a controller's
 	// class-level [Route("api/[controller]")] prefix and its verb-less
@@ -670,7 +670,7 @@ func (h *HTTPExtractor) extract(
 	// FrameworkRoutePass registry (framework_registry.go) below. React Router
 	// routes are JSX/object-config derived.
 	if (lang == "typescript" || lang == "javascript") && hasReactRouterMarkers(src) {
-		out = append(out, h.extractReactRouterRoutes(filePath, text, lines, fileNodes, lang, tree, comments)...)
+		out = append(out, h.extractReactRouterRoutes(filePath, text, lines, fileNodes, lang, tree, syntax)...)
 	}
 
 	// Go AST-based route detection (Phase 2 of spec-contract-extraction.md).
@@ -702,7 +702,7 @@ func (h *HTTPExtractor) extract(
 			continue
 		}
 		for _, m := range pat.re.FindAllStringSubmatchIndex(text, -1) {
-			if comments.contains(m[0]) {
+			if syntax.inComment(m[0]) {
 				continue
 			}
 			lineNum := lineAtOffset(lines, m[0])
@@ -795,7 +795,14 @@ func (h *HTTPExtractor) extract(
 					// words as names both imports unrelated nodes and can bind a
 					// same-named function when the actual handler is unresolved.
 					handlerTrail = callTrailSliceFrom(text, m[0], gStart)
-					if hID := resolveHandlerIdent(fileNodes, handlerName); hID != "" {
+					if syntax.hasInlineHandler(m[0], handlerTrail) {
+						// The names in its body are what the handler uses,
+						// not the handler, here and in the module-wide pass.
+						handlerIdent, handlerTrail = "", ""
+						if hID := inlineHandlerNode(fileNodes, filePath, lineNum); hID != "" {
+							symbolID = hID
+						}
+					} else if hID := resolveHandlerIdent(fileNodes, handlerName); hID != "" {
 						symbolID = hID
 					} else if hID := findInnermostResolvableHandler(fileNodes, handlerTrail); hID != "" {
 						symbolID = hID
@@ -812,7 +819,7 @@ func (h *HTTPExtractor) extract(
 			if symbolID == "" && pat.role == RoleProvider &&
 				(lang == "typescript" || lang == "javascript") &&
 				strings.Contains(lines[lineNum-1], "=>") {
-				symbolID = filePath + "::express-handler@" + strconv.Itoa(lineNum)
+				symbolID = inlineHandlerNode(fileNodes, filePath, lineNum)
 			}
 
 			// Backend frameworks (Laravel / Rails / Spring / JAX-RS / ASP.NET)
@@ -902,7 +909,7 @@ func (h *HTTPExtractor) extract(
 	// with no edits here.
 	out = append(out, runFrameworkRoutePasses(&RouteExtractCtx{
 		FilePath: filePath, Src: src, Text: text, Lines: lines,
-		FileNodes: fileNodes, Lang: lang, Tree: tree, H: h, comments: comments,
+		FileNodes: fileNodes, Lang: lang, Tree: tree, H: h, syntax: syntax,
 	})...)
 
 	// Configurable HTTP-client wrapper aliases. Calls to a
@@ -912,7 +919,7 @@ func (h *HTTPExtractor) extract(
 	// fetch/axios consumer heuristics, which are TS/JS only. Stays
 	// hard-wired: its gate reads h.ClientAliases (instance state), not src.
 	if len(h.ClientAliases) > 0 && (lang == "typescript" || lang == "javascript") {
-		out = append(out, h.detectClientAliasConsumers(filePath, text, lines, fileNodes, lang, tree, fileConsts, comments)...)
+		out = append(out, h.detectClientAliasConsumers(filePath, text, lines, fileNodes, lang, tree, fileConsts, syntax)...)
 	}
 
 	// Import-gated HTTP client-library consumers for the languages whose client
@@ -1076,6 +1083,23 @@ func findEnclosingSymbol(sortedNodes []*graph.Node, line int) string {
 		}
 	}
 	return best
+}
+
+// inlineHandlerNode returns the ID of the node the JS/TS extractor made for the
+// inline handler of the route call on line, or "" when it made none (an unusual
+// receiver, a path that is no plain string). Without any nodes to look at, it
+// returns the ID such a node has.
+func inlineHandlerNode(fileNodes []*graph.Node, filePath string, line int) string {
+	id := filePath + "::express-handler@" + strconv.Itoa(line)
+	if len(fileNodes) == 0 {
+		return id
+	}
+	for _, n := range fileNodes {
+		if n.ID == id {
+			return id
+		}
+	}
+	return ""
 }
 
 // findFunctionByName returns the ID of a function or method declared in the
